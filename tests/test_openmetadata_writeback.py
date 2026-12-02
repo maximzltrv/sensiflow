@@ -749,9 +749,7 @@ def test_a_non_object_payload_is_a_clean_connection_error() -> None:
         source.read_markup([STG])
     change = TagChange(STG, "stg_customers", "email", EMAIL, "MEDIUM", 0.9, "raw")
     result = source.write_changes([change])
-    assert [m for _, m in result.failed] == [
-        f"unexpected payload shape from http://omd.test for /tables/name/{STG}"
-    ]
+    assert [m for _, m in result.failed] == ["unexpected payload shape from http://omd.test"]
 
 
 # --- round-2 hardening ---

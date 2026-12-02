@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import unicodedata
 import uuid
 from collections import deque
@@ -34,6 +35,8 @@ from sensiflow.writeback import ApplyResult, TagChange, recheck_reason, reclassi
 
 if TYPE_CHECKING:
     import httpx
+
+logger = logging.getLogger(__name__)
 
 _TABLE_FIELDS = "columns,tags,owners"
 _PAGE_LIMIT = 100
@@ -339,6 +342,7 @@ class OpenMetadataSource:
         """Whether a catalog-supplied FQN may be used in a URL; remembers rejects (A7)."""
         if _unsafe_fqn(fqn):
             self._unsafe_names.add(fqn)
+            logger.debug("skipping catalog entry with an unusable table name")
             return False
         return True
 
@@ -355,7 +359,7 @@ class OpenMetadataSource:
             seeded = sorted(table["fullyQualifiedName"] for table in tables if _declared_pii(table))
             if not seeded:
                 raise SensiflowInputError(
-                    f"--roots-from-seeds found no PII-tagged tables at {self.host}; "
+                    "--roots-from-seeds found no PII-tagged tables in the catalog; "
                     "sensiflow needs declared PII markup to trace from "
                     "(ADR-0001 applicability precondition)"
                 )
@@ -459,7 +463,7 @@ class OpenMetadataSource:
         )
         if response.status_code == 404:
             return None, None
-        table = self._json(response, path)
+        table = self._json(response)
         if table.get("fullyQualifiedName") != fqn:
             return None, None
         return table, response.headers.get("etag")
@@ -552,7 +556,7 @@ class OpenMetadataSource:
                     for c in plan.patched
                 )
                 return
-            self._raise_for_status(response, f"/tables/{table_id}")
+            self._raise_for_status(response)
         except SensiflowConnectionError as exc:
             result.failed.extend((c, str(exc)) for c in plan.patched)
             return
@@ -723,15 +727,15 @@ class OpenMetadataSource:
         response = self._send(
             client, method, path, params=params, body=body, content_type=content_type
         )
-        return self._json(response, path)
+        return self._json(response)
 
-    def _json(self, response: httpx.Response, path: str) -> dict[str, Any]:
+    def _json(self, response: httpx.Response) -> dict[str, Any]:
         try:
             data = response.json()
         except ValueError:
-            raise SensiflowConnectionError(f"invalid JSON from {self.host} for {path}") from None
+            raise SensiflowConnectionError(f"invalid JSON from {self.host}") from None
         if not isinstance(data, dict):
-            raise SensiflowConnectionError(f"unexpected payload shape from {self.host} for {path}")
+            raise SensiflowConnectionError(f"unexpected payload shape from {self.host}")
         return data
 
     def _send(
@@ -749,8 +753,8 @@ class OpenMetadataSource:
         """One HTTP call with the shared error mapping.
 
         Statuses in ``tolerate`` are returned as-is instead of raising (callers
-        that treat e.g. 404 / 409 as an answer). Error messages carry host,
-        path and status only — never headers or bodies.
+        that treat e.g. 404 / 409 as an answer). Error messages carry host and
+        status only: never the path (it embeds catalog names), headers or bodies.
         """
         httpx_mod = _require_httpx()
         try:
@@ -764,6 +768,8 @@ class OpenMetadataSource:
                     content=json.dumps(body),
                     headers={"Content-Type": content_type, **(headers or {})},
                 )
+        except httpx_mod.InvalidURL:
+            raise SensiflowInputError("a table name produced an invalid request URL") from None
         except httpx_mod.HTTPError as exc:
             # `from None`: httpx exceptions can embed the request (headers
             # included) — keep them out of anything a caller might log.
@@ -771,15 +777,15 @@ class OpenMetadataSource:
                 f"cannot reach OpenMetadata at {self.host}: {type(exc).__name__}"
             ) from None
         if response.status_code not in tolerate:
-            self._raise_for_status(response, path)
+            self._raise_for_status(response)
         return response
 
-    def _raise_for_status(self, response: httpx.Response, path: str) -> None:
+    def _raise_for_status(self, response: httpx.Response) -> None:
         if response.status_code == 401:
             raise SensiflowConnectionError(
                 f"authentication failed (401) at {self.host} — check the JWT token"
             )
         if response.status_code >= 400:
             raise SensiflowConnectionError(
-                f"OpenMetadata at {self.host} returned {response.status_code} for {path}"
+                f"OpenMetadata at {self.host} returned {response.status_code}"
             )
