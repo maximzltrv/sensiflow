@@ -14,8 +14,9 @@ import httpx
 import pytest
 
 from sensiflow import GraphSelection, SensiflowInputError
-from sensiflow.sources.openmetadata import OpenMetadataSource, _fqn_problem, _validate_fqn
-from tests.test_openmetadata import PREFIX, TOKEN, _handler, make_source
+from sensiflow.sources.openmetadata import OpenMetadataSource, _unsafe_fqn
+from tests.support import PREFIX, TOKEN
+from tests.test_openmetadata import _handler, make_source
 
 HOSTILE = [
     "",
@@ -36,17 +37,15 @@ HOSTILE = [
 
 
 @pytest.mark.parametrize("fqn", HOSTILE)
-def test_validate_fqn_rejects_hostile_names(fqn: str) -> None:
-    with pytest.raises(SensiflowInputError):
-        _validate_fqn(fqn)
+def test_unsafe_fqn_flags_hostile_names(fqn: str) -> None:
+    assert _unsafe_fqn(fqn)
 
 
 @pytest.mark.parametrize(
     "fqn", [f"{PREFIX}.mart_customer_dump", 'svc."quoted.name".t', "svc.db.schema.tbl 1", "a.b-c_d"]
 )
-def test_validate_fqn_accepts_ordinary_names(fqn: str) -> None:
-    assert _validate_fqn(fqn) == fqn
-    assert _fqn_problem(fqn) is None
+def test_unsafe_fqn_accepts_ordinary_names(fqn: str) -> None:
+    assert not _unsafe_fqn(fqn)
 
 
 @pytest.mark.parametrize("fqn", ["a/b", "a?x=1", "a#frag", "a%2fb", "a\nb", ".."])
