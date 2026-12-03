@@ -1,0 +1,4 @@
+/.github/ @maximzltrv
+/tests/test_ci_workflow.py @maximzltrv
+/build-tools/ @maximzltrv
+/scripts/lock-build-tools.sh @maximzltrv

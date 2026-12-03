@@ -10,3 +10,5 @@
 # Only Python sources of the package: stray caches, editor droppings or data
 # files under src/ never reach the wheel.
 !src/sensiflow/**/*.py
+!build-tools/pip.txt
+!build-tools/requirements-py3.13.txt

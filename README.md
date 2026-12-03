@@ -1,5 +1,7 @@
 # sensiflow
 
+[![CI](https://github.com/maximzltrv/sensiflow/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/maximzltrv/sensiflow/actions/workflows/ci.yml)
+
 Propagate PII tags along data lineage and classify **how exposed** the PII is at
 each downstream data product.
 
@@ -119,11 +121,11 @@ scripts/docker-build.sh   # builds sensiflow:<version> from a clean `git archive
 # server mode
 docker run --rm -p 8000:8000 \
   -e OMD_HOST -e OMD_TOKEN -e SENSIFLOW_API_TOKEN \
-  sensiflow:0.2.0
+  sensiflow:0.2.1
 
 # CLI mode (same image)
 docker run --rm -e OMD_HOST -e OMD_TOKEN \
-  sensiflow:0.2.0 check --source openmetadata --fail-on HIGH
+  sensiflow:0.2.1 check --source openmetadata --fail-on HIGH
 ```
 
 ## Development

@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a run on master: the next merge must not hide a red result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test (py${{ matrix.python-version }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain always runs on Python 3.13; the matrix interpreter is only the
+      # target of Poetry's environment (Poetry is not on PATH).
+      - name: Set up the toolchain Python
+        id: toolchain
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          update-environment: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      # pip comes from a hash-locked file; setup-python's own pip upgrade is not hashed.
+      - name: Upgrade pip
+        env:
+          TOOLCHAIN_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+        run: '"${TOOLCHAIN_PYTHON}" -I -m pip install --require-hashes --no-deps --only-binary :all: -r build-tools/pip.txt'
+      - name: Check pip version
+        env:
+          PIP_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+          PIP_VERSION: "26.3"
+        run: '[ "$("${PIP_PYTHON}" -I -c ''import pip; print(pip.__version__)'')" = "${PIP_VERSION}" ]'
+      # The toolchain is hash-locked; regenerate with scripts/lock-build-tools.sh.
+      - name: Install Poetry
+        env:
+          TOOLCHAIN_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+        run: '"${TOOLCHAIN_PYTHON}" -I -m pip install --require-hashes --no-deps --only-binary :all: -r build-tools/requirements-py3.13.txt'
+      - name: Install dependencies
+        env:
+          TOOLCHAIN_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+        run: |
+          "${TOOLCHAIN_PYTHON}" -I -m poetry env use "$(command -v python)"
+          "${TOOLCHAIN_PYTHON}" -I -m poetry install --all-extras --no-interaction
+      - name: Check the interpreter
+        env:
+          TOOLCHAIN_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+          EXPECTED_PYTHON: ${{ matrix.python-version }}
+        run: |
+          "${TOOLCHAIN_PYTHON}" -I -m poetry run python --version
+          actual="$("${TOOLCHAIN_PYTHON}" -I -m poetry run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
+          [ "${actual}" = "${EXPECTED_PYTHON}" ]
+      - name: Ruff
+        env:
+          TOOLCHAIN_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+        run: '"${TOOLCHAIN_PYTHON}" -I -m poetry run ruff check .'
+      - name: Mypy
+        env:
+          TOOLCHAIN_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+        run: '"${TOOLCHAIN_PYTHON}" -I -m poetry run mypy'
+      - name: Pytest
+        env:
+          TOOLCHAIN_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+        run: '"${TOOLCHAIN_PYTHON}" -I -m poetry run pytest'
+
+  minimal-install:
+    name: minimal-install (py${{ matrix.python-version }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Upgrade pip
+        run: 'python -I -m pip install --require-hashes --no-deps --only-binary :all: -r build-tools/pip.txt'
+      - name: Check pip version
+        env:
+          PIP_PYTHON: python
+          PIP_VERSION: "26.3"
+        run: '[ "$("${PIP_PYTHON}" -I -c ''import pip; print(pip.__version__)'')" = "${PIP_VERSION}" ]'
+      # Deliberately mimics an end-user install (no extras, build backend
+      # resolved at run time). Same bounded impact: read-only token, no secrets.
+      - name: Install the package without extras
+        run: python -I -m pip install .
+      - name: Import the core
+        run: python -c "import sensiflow; print(sensiflow.__version__)"
+      - name: Offline smoke
+        run: sensiflow report --source mock
+
+  ci-ok:
+    name: ci-ok
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    needs: [test, minimal-install]
+    if: always()
+    steps:
+      - name: Require every job to succeed
+        env:
+          NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
+          EXPECTED_JOBS: "2"
+        run: |
+          echo "needed job results: ${NEEDS_RESULTS}"
+          [ -n "${NEEDS_RESULTS}" ] || exit 1
+          count=0
+          # The expansion is unquoted on purpose: it splits the results into words.
+          for result in ${NEEDS_RESULTS}; do
+            [ "${result}" = "success" ] || exit 1
+            count=$((count + 1))
+          done
+          [ "${count}" -eq "${EXPECTED_JOBS}" ] || exit 1

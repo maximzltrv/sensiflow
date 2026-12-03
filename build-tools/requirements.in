@@ -1,0 +1,5 @@
+# Build toolchain used by CI and by the Docker builder stage. Direct pins only;
+# the hash-locked closure is generated into requirements-py3.13.txt.
+# Regenerate with scripts/lock-build-tools.sh after editing this file.
+poetry==2.5.2
+poetry-plugin-export==1.10.2

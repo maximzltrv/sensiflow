@@ -1,0 +1,5 @@
+# The lock generator: pip-tools and the pip that runs it, hash-locked into
+# lock-tools-py3.13.txt by scripts/lock-build-tools.sh. The pip pin is shared with
+# build-tools/pip.txt, the CI pip check (`PIP_VERSION`) and floors.txt.
+pip-tools==7.7.0
+pip==26.3
