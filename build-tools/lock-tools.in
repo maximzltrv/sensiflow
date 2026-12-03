@@ -2,4 +2,4 @@
 # lock-tools-py3.13.txt by scripts/lock-build-tools.sh. The pip pin is shared with
 # the CI workflow (`pip-version`) and with floors.txt.
 pip-tools==7.7.0
-pip==26.2.2
+pip==26.3
