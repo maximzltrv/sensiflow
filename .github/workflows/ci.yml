@@ -35,8 +35,8 @@ jobs:
         env:
           MIN_PIP: "26.2"
         run: |
-          python -m pip --version
-          python - <<'PY'
+          python -I -m pip --version
+          python -I - <<'PY'
           import os
           import re
 
@@ -49,10 +49,11 @@ jobs:
           if tuple(int(part) for part in found.groups()) < need:
               raise SystemExit(f"pip {pip.__version__} is older than {os.environ['MIN_PIP']}")
           PY
-      # Tooling is resolved from PyPI at run time, without hashes. The impact is
-      # bounded: the token is read-only and the job holds no secrets.
+      # The toolchain is hash-locked; regenerate with scripts/lock-build-tools.sh.
       - name: Install Poetry
-        run: python -m pip install poetry==2.5.2
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: python -I -m pip install --require-hashes --no-deps -r "build-tools/requirements-py${PYTHON_VERSION}.txt"
       - name: Install dependencies
         run: poetry install --all-extras --no-interaction
       - name: Check the interpreter
@@ -90,8 +91,8 @@ jobs:
         env:
           MIN_PIP: "26.2"
         run: |
-          python -m pip --version
-          python - <<'PY'
+          python -I -m pip --version
+          python -I - <<'PY'
           import os
           import re
 
@@ -107,7 +108,7 @@ jobs:
       # Deliberately mimics an end-user install (no extras, build backend
       # resolved at run time). Same bounded impact: read-only token, no secrets.
       - name: Install the package without extras
-        run: python -m pip install .
+        run: python -I -m pip install .
       - name: Import the core
         run: python -c "import sensiflow; print(sensiflow.__version__)"
       - name: Offline smoke
