@@ -1,41 +1,98 @@
 #!/usr/bin/env bash
-# Regenerate build-tools/requirements-py3.X.txt (hash-locked Poetry toolchain).
+# Regenerate the hash-locked build toolchain in build-tools/:
+#   lock-tools-py3.13.txt     the lock generator (pip-tools and pip)
+#   requirements-py3.13.txt   Poetry and its plugin, used by CI and the Docker builder
 #
-# The lock is specific to the platform and the Python minor version, so each file is
-# compiled inside the official python:3.X-slim Linux image, never on the host.
-# pip-tools exists only inside that throwaway container; it is not a project
-# dependency and is installed nowhere else.
+# Everything runs in one throwaway linux/amd64 python:3.13-slim container (the lock is
+# specific to platform and Python minor version), never on the host. The generator is
+# installed from its own hash-locked file; pip-tools is not a project dependency.
 #
-# Usage: scripts/lock-build-tools.sh
-# Keep the version list below equal to the Python classifiers in pyproject.toml (a test checks it).
-# Bump an image digest or PIP_TOOLS deliberately and review the resulting diff.
+# Cooldown: pass 1 resolves with `--uploaded-prior-to` (releases newer than the cutoff
+# are ignored). Pass 2 resolves with hashes, constrained to the pass 1 pins plus
+# floors.txt, with cooldown-exceptions.txt replacing the pins of the named packages.
+# A cooled pin below a floor without an exception fails the run. Move COOLDOWN_CUTOFF
+# forward deliberately when you re-lock; keep it at least 7 days in the past.
+#
+# Usage:  scripts/lock-build-tools.sh              regenerate both lock files
+#         scripts/lock-build-tools.sh bootstrap    one-off: install pip-tools==7.7.0
+#                                                  WITHOUT hashes to create the first
+#                                                  lock-tools-py3.13.txt; a later normal
+#                                                  run must produce an empty diff.
 set -euo pipefail
 
-PIP_TOOLS="7.7.0"
-
-image_for() {
-    case "$1" in
-        3.10) echo "python:3.10-slim@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d" ;;
-        3.11) echo "python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34" ;;
-        3.12) echo "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016" ;;
-        3.13) echo "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7" ;;
-        *) echo "no image for Python $1" >&2; return 1 ;;
-    esac
-}
+IMAGE="python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
+COOLDOWN_CUTOFF="2026-11-26T00:00:00Z"
+MODE="${1:-lock}"
 
 cd "$(git rev-parse --show-toplevel)"
 
-for version in 3.10 3.11 3.12 3.13; do
-    echo "locking for Python ${version}" >&2
-    docker run --rm --user "$(id -u):$(id -g)" \
-        -v "${PWD}/build-tools:/work" -w /work \
-        -e HOME=/tmp -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
-        "$(image_for "${version}")" \
-        sh -euc "
-            python -m venv /tmp/lock
-            /tmp/lock/bin/python -m pip install --quiet --no-cache-dir pip-tools==${PIP_TOOLS}
-            /tmp/lock/bin/python -m pip --version >&2
-            /tmp/lock/bin/pip-compile --generate-hashes --strip-extras --no-emit-index-url \
-                --output-file requirements-py${version}.txt requirements.in
-        "
-done
+docker run --rm -i --platform linux/amd64 --user "$(id -u):$(id -g)" \
+    -v "${PWD}/build-tools:/work" -w /work \
+    -e HOME=/tmp -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    -e "COOLDOWN_CUTOFF=${COOLDOWN_CUTOFF}" -e "MODE=${MODE}" \
+    "${IMAGE}" sh -eu <<'INNER'
+python -m venv /tmp/lock
+if [ "${MODE}" = bootstrap ]; then
+    /tmp/lock/bin/python -I -m pip install --quiet --no-cache-dir \
+        --uploaded-prior-to "${COOLDOWN_CUTOFF}" pip-tools==7.7.0
+else
+    /tmp/lock/bin/python -I -m pip install --quiet --no-cache-dir \
+        --require-hashes --no-deps --only-binary :all: -r lock-tools-py3.13.txt
+fi
+/tmp/lock/bin/python -I -m pip --version >&2
+
+lock() {
+    source_file="$1"
+    output_file="$2"
+    /tmp/lock/bin/pip-compile --quiet --strip-extras --no-emit-index-url --allow-unsafe \
+        --no-header --no-annotate --pip-args "--uploaded-prior-to ${COOLDOWN_CUTOFF}" \
+        --output-file /tmp/cooled.txt "${source_file}"
+    python -I - <<'PY'
+import re
+
+excepted = {
+    line.split("==")[0].strip().lower()
+    for line in open("cooldown-exceptions.txt")
+    if line.strip() and not line.lstrip().startswith("#")
+}
+with open("/tmp/cooled.txt") as src, open("/tmp/cooled-constraints.txt", "w") as dst:
+    for line in src:
+        name = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", line)
+        if line.strip() and not line.startswith("#") and name:
+            if name.group(0).lower() in excepted:
+                continue
+        dst.write(line)
+PY
+    /tmp/lock/bin/pip-compile --quiet --generate-hashes --strip-extras --no-emit-index-url \
+        --allow-unsafe -c /tmp/cooled-constraints.txt -c floors.txt \
+        -c cooldown-exceptions.txt --output-file "${output_file}" "${source_file}"
+    python -I - "${output_file}" <<'PY'
+import re
+import sys
+
+def pins(path):
+    found = {}
+    for line in open(path):
+        match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)", line)
+        if match:
+            found[match[1].lower()] = match[2]
+    return found
+
+cooled = pins("/tmp/cooled.txt")
+excepted = pins("cooldown-exceptions.txt")
+locked = pins(sys.argv[1])
+problems = [
+    f"{name}=={version}: not the cooled pin {cooled.get(name)}"
+    for name, version in locked.items()
+    if name not in excepted and cooled.get(name) != version
+]
+problems += [f"exception {n}=={v} not in the lock" for n, v in excepted.items()
+             if n in cooled and locked.get(n) != v]
+if problems:
+    raise SystemExit("cooldown audit failed:\n" + "\n".join(problems))
+PY
+}
+
+lock lock-tools.in lock-tools-py3.13.txt
+lock requirements.in requirements-py3.13.txt
+INNER
