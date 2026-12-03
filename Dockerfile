@@ -3,7 +3,7 @@
 # ---- builder: build the wheel and export the pinned dependency set ----------
 FROM python:3.13.18@sha256:f32f0f0e0d159bb11df450a10a84e9fae1ff115d4e67710f082a47d0a139dad9 AS builder
 
-RUN pip install --no-cache-dir poetry==2.5.2 poetry-plugin-export==1.10.1
+RUN pip install --no-cache-dir poetry==2.5.2 poetry-plugin-export==1.10.2
 
 WORKDIR /build
 COPY pyproject.toml poetry.lock README.md LICENSE ./

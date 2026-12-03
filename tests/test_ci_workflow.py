@@ -2,7 +2,11 @@
 
 Tests that take ``any_workflow`` run against every file in ``.github/workflows/``: the
 security rules must hold for any workflow that is ever added. Tests that take
-``workflow`` check ``ci.yml`` specifically (matrix, ``ci-ok`` gate, pinned tooling).
+``workflow`` check ``ci.yml`` specifically (matrix, gate scripts, pinned tooling).
+
+The approach is allowlists, not deny-lists: a key, trigger, permission, action or
+expression that is not named here fails the suite, so every widening of the workflow
+is a deliberate, reviewed edit of this file (which CODEOWNERS routes to the owner).
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -26,12 +31,30 @@ DOCKERFILE = ROOT / "Dockerfile"
 CODEOWNERS = ROOT / ".github" / "CODEOWNERS"
 
 PY_CLASSIFIER = "Programming Language :: Python :: "
-SHA_PIN = re.compile(r"^(?P<action>[^@\s]+)@(?P<sha>[0-9a-f]{40})$")
-ALLOWED_ACTIONS = {"actions/checkout", "actions/setup-python"}
+MATRIX_EXPR = "${{ matrix.python-version }}"
+
+# action -> (commit SHA, release the SHA belongs to). A bump is an edit of this map.
+# A SHA that is merely 40-hex is not enough: a commit that exists only in a fork
+# resolves under the parent repository name.
+ACTION_PINS = {
+    "actions/checkout": ("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1"),
+    "actions/setup-python": ("6d4fd22b20465ccc0f7354476588e8df7c9ca0e0", "v7.1.0"),
+}
+USES_LINE = re.compile(r"\buses:\s*(?P<action>[^@\s]+)@(?P<sha>\S+)(?:\s+#\s*(?P<version>\S+))?")
 ALLOWED_RUNNERS = {"ubuntu-26.04"}
 # Lower Poetry releases have published advisories (fixed in 2.5.2).
 MIN_POETRY = (2, 5, 2)
-EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}")
+EXPECTED_EXPORT_PLUGIN = "1.10.2"
+
+TOP_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
+JOB_KEYS = {"name", "runs-on", "timeout-minutes", "strategy", "steps", "needs", "if"}
+STEP_KEYS = {"name", "uses", "with", "run", "env"}
+WITH_KEYS = {
+    "actions/checkout": {"persist-credentials"},
+    "actions/setup-python": {"python-version"},
+}
+
+EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 ALLOWED_EXPRESSIONS = {
     "github.workflow",
     "github.ref",
@@ -39,7 +62,47 @@ ALLOWED_EXPRESSIONS = {
     "matrix.python-version",
     "join(needs.*.result, ' ')",
 }
-FORBIDDEN_CONTEXT = ("github.event.", "github.head_ref", "inputs.")
+FORBIDDEN_SUBSTRINGS = (
+    "github.event.",
+    "github.head_ref",
+    "inputs.",
+    "secrets",
+    "tojson(github",
+    "github.token",
+)
+
+PIP_CHECK_SCRIPT = """\
+python -m pip --version
+python - <<'PY'
+import os
+import re
+
+import pip
+
+need = tuple(int(part) for part in os.environ["MIN_PIP"].split("."))
+found = re.match(r"(\\d+)\\.(\\d+)", pip.__version__)
+if found is None:
+    raise SystemExit(f"cannot parse the pip version {pip.__version__}")
+if tuple(int(part) for part in found.groups()) < need:
+    raise SystemExit(f"pip {pip.__version__} is older than {os.environ['MIN_PIP']}")
+PY
+"""
+INTERPRETER_CHECK_SCRIPT = """\
+poetry run python --version
+actual="$(poetry run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
+[ "${actual}" = "${EXPECTED_PYTHON}" ]
+"""
+CI_OK_SCRIPT = """\
+echo "needed job results: ${NEEDS_RESULTS}"
+[ -n "${NEEDS_RESULTS}" ] || exit 1
+count=0
+# The expansion is unquoted on purpose: it splits the results into words.
+for result in ${NEEDS_RESULTS}; do
+  [ "${result}" = "success" ] || exit 1
+  count=$((count + 1))
+done
+[ "${count}" -eq "${EXPECTED_JOBS}" ] || exit 1
+"""
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -93,10 +156,6 @@ def _uses(workflow: dict[str, Any]) -> list[str]:
     return refs + [step["uses"] for _, step in _all_steps(workflow) if "uses" in step]
 
 
-def _runs(job: dict[str, Any]) -> list[str]:
-    return [step["run"].strip() for step in _steps(job) if "run" in step]
-
-
 def _strings(node: Any) -> Iterator[str]:
     """Every string value anywhere in a parsed YAML document."""
     if isinstance(node, str):
@@ -111,6 +170,30 @@ def _strings(node: Any) -> Iterator[str]:
 
 def _version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
+
+
+def _expression_problems(document: Any) -> list[str]:
+    """Expressions that are unbalanced, not allow-listed, or reach forbidden context.
+
+    GitHub accepts an expression that spans lines inside a block scalar, so the pattern
+    uses DOTALL and the `${{` count must equal the number of matched expressions.
+    """
+    problems: list[str] = []
+    for text in _strings(document):
+        matches = EXPRESSION.findall(text)
+        if text.count("${{") != len(matches):
+            problems.append(f"unbalanced expression: {text!r}")
+        problems += [
+            f"expression not allow-listed: {m.strip()!r}"
+            for m in matches
+            if m.strip() not in ALLOWED_EXPRESSIONS
+        ]
+        problems += [
+            f"forbidden {word!r} in {text!r}"
+            for word in FORBIDDEN_SUBSTRINGS
+            if word in text.lower()
+        ]
+    return problems
 
 
 def _classifier_versions(text: str) -> list[str]:
@@ -135,31 +218,113 @@ def _matrix(workflow: dict[str, Any], job: str = "test") -> list[str]:
     return versions
 
 
-# --- every workflow file -----------------------------------------------------------
+def _pinned(text: str, package: str) -> str:
+    pins: list[str] = re.findall(rf"\b{re.escape(package)}==(\d+\.\d+\.\d+)", text)
+    assert len(pins) == 1, pins
+    return pins[0]
+
+
+def _step(name: str, **fields: Any) -> dict[str, Any]:
+    return {"name": name, **fields}
+
+
+def _action_step(name: str, action: str, **with_: Any) -> dict[str, Any]:
+    sha, _ = ACTION_PINS[action]
+    return _step(name, uses=f"{action}@{sha}", **({"with": with_} if with_ else {}))
+
+
+def _expected_steps(poetry: str) -> dict[str, list[dict[str, Any]]]:
+    """The exact step list of every ci.yml job (whole-step equality, no substring checks)."""
+    checkout = _action_step("Check out", "actions/checkout", **{"persist-credentials": False})
+    setup = _action_step("Set up Python", "actions/setup-python", **{"python-version": MATRIX_EXPR})
+    pip_check = _step("Check pip version", env={"MIN_PIP": "26.2"}, run=PIP_CHECK_SCRIPT)
+    return {
+        "test": [
+            checkout,
+            setup,
+            pip_check,
+            _step("Install Poetry", run=f"python -m pip install poetry=={poetry}"),
+            _step("Install dependencies", run="poetry install --all-extras --no-interaction"),
+            _step(
+                "Check the interpreter",
+                env={"EXPECTED_PYTHON": MATRIX_EXPR},
+                run=INTERPRETER_CHECK_SCRIPT,
+            ),
+            _step("Ruff", run="poetry run ruff check ."),
+            _step("Mypy", run="poetry run mypy"),
+            _step("Pytest", run="poetry run pytest"),
+        ],
+        "minimal-install": [
+            checkout,
+            setup,
+            pip_check,
+            _step("Install the package without extras", run="python -m pip install ."),
+            _step(
+                "Import the core",
+                run='python -c "import sensiflow; print(sensiflow.__version__)"',
+            ),
+            _step("Offline smoke", run="sensiflow report --source mock"),
+        ],
+        "ci-ok": [
+            _step(
+                "Require every job to succeed",
+                env={
+                    "NEEDS_RESULTS": "${{ join(needs.*.result, ' ') }}",
+                    "EXPECTED_JOBS": "2",
+                },
+                run=CI_OK_SCRIPT,
+            )
+        ],
+    }
+
+
+# --- every workflow file: structure allowlists --------------------------------------
 
 
 def test_workflows_directory_has_workflow_files() -> None:
     assert WORKFLOW in WORKFLOW_FILES
 
 
-def test_every_uses_reference_is_pinned_to_a_commit_sha(any_workflow: dict[str, Any]) -> None:
-    refs = _uses(any_workflow)
-    assert refs
-    assert [ref for ref in refs if not SHA_PIN.match(ref)] == []
+def test_only_allow_listed_keys_are_used(any_workflow: dict[str, Any]) -> None:
+    # Keys such as `defaults`, `env`, `services`, `container`, `continue-on-error`,
+    # `shell`, `working-directory`, a step-level `if` or `permissions` per job change
+    # what runs or whether a failure counts; none is allowed.
+    offenders = [f"top-level: {k}" for k in set(any_workflow) - TOP_KEYS]
+    for name, job in _jobs(any_workflow).items():
+        offenders += [f"job {name}: {k}" for k in set(job) - JOB_KEYS]
+        offenders += [
+            f"job {name} step {step.get('name')}: {k}"
+            for step in _steps(job)
+            for k in set(step) - STEP_KEYS
+        ]
+    assert offenders == []
 
 
-def test_every_job_has_steps_or_calls_a_reusable_workflow(any_workflow: dict[str, Any]) -> None:
+def test_job_level_if_is_only_the_always_gate(any_workflow: dict[str, Any]) -> None:
+    # A skipped job reports `skipped`, which branch protection counts as passed.
+    offenders = [
+        n
+        for n, job in _jobs(any_workflow).items()
+        if "if" in job and (n, job["if"]) != ("ci-ok", "always()")
+    ]
+    assert offenders == []
+
+
+def test_every_job_defines_steps(any_workflow: dict[str, Any]) -> None:
+    # Reusable-workflow jobs (`uses:` without `steps`) are rejected outright.
     assert [n for n, job in _jobs(any_workflow).items() if "steps" not in job] == []
 
 
-def test_only_known_actions_are_used_each_at_one_pin(any_workflow: dict[str, Any]) -> None:
-    pins: dict[str, set[str]] = {}
-    for ref in _uses(any_workflow):
-        match = SHA_PIN.match(ref)
-        assert match, ref
-        pins.setdefault(match["action"].lower(), set()).add(match["sha"])
-    assert set(pins) == ALLOWED_ACTIONS
-    assert {action: shas for action, shas in pins.items() if len(shas) > 1} == {}
+def test_triggers_are_unfiltered_pull_request_and_master_push(
+    any_workflow: dict[str, Any],
+) -> None:
+    # A path or branch filter on pull_request could skip the run and leave a required
+    # check pending forever; pull_request_target would run fork code with a write token.
+    triggers = any_workflow["on"]
+    assert "pull_request_target" not in triggers
+    assert set(triggers) == {"pull_request", "push"}
+    assert triggers["pull_request"] is None
+    assert triggers["push"] == {"branches": ["master"]}
 
 
 def test_top_level_permissions_are_read_only_contents(any_workflow: dict[str, Any]) -> None:
@@ -167,30 +332,85 @@ def test_top_level_permissions_are_read_only_contents(any_workflow: dict[str, An
     assert any_workflow["permissions"] == {"contents": "read"}
 
 
-def test_no_job_widens_the_top_level_permissions(any_workflow: dict[str, Any]) -> None:
-    # Job-level `permissions` replace the top-level block for that job, so a job could
-    # grant itself `write-all` while the top-level guard stays green.
-    offenders: list[str] = []
-    for name, job in _jobs(any_workflow).items():
-        if "permissions" not in job:
-            continue
-        perms = job["permissions"]
-        if not isinstance(perms, dict):
-            offenders.append(f"{name}: permissions must be a mapping, got {perms!r}")
-            continue
-        offenders += [
-            f"{name}: {scope}: {level}"
-            for scope, level in perms.items()
-            if level != "none" and (scope, level) != ("contents", "read")
-        ]
+def test_concurrency_cancels_only_superseded_pull_request_runs(
+    any_workflow: dict[str, Any],
+) -> None:
+    concurrency = any_workflow["concurrency"]
+    assert set(concurrency) == {"group", "cancel-in-progress"}
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert "github.ref" in concurrency["group"]
+
+
+def test_every_job_has_a_sane_timeout(any_workflow: dict[str, Any]) -> None:
+    # `timeout-minutes: 0` or a huge value would defeat the point of a timeout.
+    offenders = [
+        n
+        for n, job in _jobs(any_workflow).items()
+        if type(job.get("timeout-minutes")) is not int or not 1 <= job["timeout-minutes"] <= 30
+    ]
     assert offenders == []
 
 
-def test_no_pull_request_target_trigger(any_workflow: dict[str, Any]) -> None:
-    triggers = any_workflow["on"]
-    assert "pull_request_target" not in triggers
-    assert set(triggers) == {"pull_request", "push"}
-    assert triggers["push"]["branches"] == ["master"]
+def test_every_job_runs_on_an_explicit_github_hosted_runner(any_workflow: dict[str, Any]) -> None:
+    # The workflow runs fork PR code, so no self-hosted runner. A floating label such as
+    # `ubuntu-latest` changes the image under us, so the allowlist names the version.
+    offenders = [
+        n for n, job in _jobs(any_workflow).items() if job["runs-on"] not in ALLOWED_RUNNERS
+    ]
+    assert offenders == []
+
+
+def test_strategy_only_sets_fail_fast_false_and_the_python_matrix(
+    any_workflow: dict[str, Any],
+) -> None:
+    # `include`, `exclude` or `max-parallel` would change which legs run.
+    offenders: list[str] = []
+    for name, job in _jobs(any_workflow).items():
+        strategy = job.get("strategy")
+        if strategy is None:
+            continue
+        if set(strategy) != {"fail-fast", "matrix"} or strategy["fail-fast"] is not False:
+            offenders.append(f"{name}: strategy {strategy}")
+        elif set(strategy["matrix"]) != {"python-version"}:
+            offenders.append(f"{name}: matrix keys {set(strategy['matrix'])}")
+        elif not all(re.fullmatch(r"3\.\d+", v) for v in strategy["matrix"]["python-version"]):
+            offenders.append(f"{name}: matrix values {strategy['matrix']['python-version']}")
+    assert offenders == []
+
+
+def test_matrix_jobs_have_one_setup_python_that_reads_the_matrix(
+    any_workflow: dict[str, Any],
+) -> None:
+    offenders: list[str] = []
+    for name, job in _jobs(any_workflow).items():
+        if "strategy" not in job:
+            continue
+        setups = [s for s in _steps(job) if s.get("uses", "").lower().startswith("actions/setup-p")]
+        if len(setups) != 1 or setups[0].get("with", {}).get("python-version") != MATRIX_EXPR:
+            offenders.append(name)
+    assert offenders == []
+
+
+# --- every workflow file: actions and expressions -----------------------------------
+
+
+def test_every_uses_reference_is_the_exact_known_pin(any_workflow: dict[str, Any]) -> None:
+    # Subset check: a workflow may use fewer actions, never an unknown one or another SHA.
+    refs = _uses(any_workflow)
+    assert refs
+    expected = {f"{action}@{sha}" for action, (sha, _) in ACTION_PINS.items()}
+    assert [ref for ref in refs if ref not in expected] == []
+
+
+def test_with_blocks_only_carry_allow_listed_keys(any_workflow: dict[str, Any]) -> None:
+    offenders = [
+        f"{name}: {step['uses']}: {key}"
+        for name, step in _all_steps(any_workflow)
+        if "uses" in step
+        for key in set(step.get("with", {}))
+        - WITH_KEYS.get(step["uses"].split("@")[0].lower(), set())
+    ]
+    assert offenders == []
 
 
 def test_every_checkout_drops_credentials_whatever_the_case(any_workflow: dict[str, Any]) -> None:
@@ -210,51 +430,53 @@ def test_every_checkout_drops_credentials_whatever_the_case(any_workflow: dict[s
     assert offenders == []
 
 
-def test_every_job_has_a_timeout(any_workflow: dict[str, Any]) -> None:
-    assert [n for n, job in _jobs(any_workflow).items() if "timeout-minutes" not in job] == []
-
-
-def test_every_job_runs_on_an_explicit_github_hosted_runner(any_workflow: dict[str, Any]) -> None:
-    # The workflow runs fork PR code, so no self-hosted runner. A floating label such as
-    # `ubuntu-latest` changes the image under us, so the allowlist names the version.
+@pytest.mark.parametrize("path", WORKFLOW_FILES, ids=lambda p: p.name)
+def test_version_comments_match_the_recorded_release(path: Path) -> None:
+    lines = [
+        m for line in path.read_text(encoding="utf-8").splitlines() if (m := USES_LINE.search(line))
+    ]
+    assert lines
     offenders = [
-        n for n, job in _jobs(any_workflow).items() if job["runs-on"] not in ALLOWED_RUNNERS
+        m.group(0)
+        for m in lines
+        if m["action"].lower() not in ACTION_PINS
+        or m["sha"] != ACTION_PINS[m["action"].lower()][0]
+        or m["version"] != ACTION_PINS[m["action"].lower()][1]
     ]
     assert offenders == []
 
 
-def test_no_job_or_step_continues_on_error(any_workflow: dict[str, Any]) -> None:
-    # continue-on-error turns a red job into `success` in needs.*.result, so ci-ok
-    # would pass over a failing test leg.
-    offenders = [name for name, job in _jobs(any_workflow).items() if "continue-on-error" in job]
-    offenders += [
-        f"{name}/{step.get('name', step.get('uses', step.get('run')))}"
-        for name, step in _all_steps(any_workflow)
-        if "continue-on-error" in step
-    ]
-    assert offenders == []
+def test_expressions_are_balanced_allow_listed_and_free_of_forbidden_context(
+    any_workflow: dict[str, Any],
+) -> None:
+    # Covers secrets, github.event.*, github.head_ref, inputs.*, toJSON(github), the token.
+    assert _expression_problems(any_workflow) == []
 
 
-def test_run_steps_use_the_runner_default_shell(any_workflow: dict[str, Any]) -> None:
-    # The default on ubuntu runners is `bash -e {0}`: any failing command fails the
-    # step. A custom shell (for example `bash +e {0}`) could silently drop that.
-    assert "defaults" not in any_workflow
-    assert [n for n, job in _jobs(any_workflow).items() if "defaults" in job] == []
-    assert [n for n, step in _all_steps(any_workflow) if "shell" in step] == []
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "env:\n  X: ${{ toJSON(github) }}\n",
+        "env:\n  X: |\n    ${{\n    toJSON(github) }}\n",
+        "env:\n  X: |\n    ${{\n    secrets['X'] }}\n",
+        "env:\n  X: |\n    ${{ secrets.X }}\n",
+        "env:\n  X: |\n    ${{ github.event.pull_request.title }}\n",
+        "env:\n  X: |\n    ${{\n    github.head_ref\n    }}\n",
+        "env:\n  X: ${{ github.token }}\n",
+        "env:\n  X: ${{ matrix.python-version\n",
+        "env:\n  X: ${{ matrix.python-version }} ${{ github.actor }}\n",
+        "run: echo secrets\n",
+    ],
+)
+def test_expression_checker_rejects_multiline_and_hidden_forms(snippet: str) -> None:
+    assert _expression_problems(yaml.safe_load(snippet)) != []
 
 
-def test_workflow_does_not_reference_secrets(any_workflow: dict[str, Any]) -> None:
-    assert [s for s in _strings(any_workflow) if "secrets." in s] == []
-
-
-def test_setup_python_does_not_enable_a_dependency_cache(any_workflow: dict[str, Any]) -> None:
-    setups = [
-        name
-        for name, step in _all_steps(any_workflow)
-        if step.get("uses", "").lower().startswith("actions/setup-python@")
-        and any(key.startswith("cache") for key in step.get("with", {}))
-    ]
-    assert setups == []
+def test_expression_checker_accepts_the_allow_listed_forms() -> None:
+    document = yaml.safe_load(
+        "a: ${{ matrix.python-version }}\nb: |\n  ${{ join(needs.*.result, ' ') }}\n"
+    )
+    assert _expression_problems(document) == []
 
 
 def test_run_blocks_do_not_write_to_the_runner_environment_files(
@@ -264,80 +486,31 @@ def test_run_blocks_do_not_write_to_the_runner_environment_files(
     assert [r for r in runs if "GITHUB_ENV" in r or "GITHUB_PATH" in r] == []
 
 
-def test_no_value_reads_attacker_controlled_context(any_workflow: dict[str, Any]) -> None:
-    offenders = [s for s in _strings(any_workflow) if any(c in s for c in FORBIDDEN_CONTEXT)]
-    assert offenders == []
-
-
 def test_run_blocks_contain_no_expression_interpolation(any_workflow: dict[str, Any]) -> None:
     # Values reach scripts through `env`, never by `${{ }}` inside the script text.
     runs = [step["run"] for _, step in _all_steps(any_workflow) if "run" in step]
     assert [r for r in runs if "${{" in r] == []
 
 
-def test_only_allow_listed_expressions_are_used(any_workflow: dict[str, Any]) -> None:
-    used = {m.strip() for s in _strings(any_workflow) for m in EXPRESSION.findall(s)}
-    assert used - ALLOWED_EXPRESSIONS == set()
+# --- ci.yml: the exact step lists ---------------------------------------------------
 
 
-# --- ci.yml: gating and tooling ----------------------------------------------------
-
-
-def test_workflow_cancels_only_superseded_pull_request_runs(workflow: dict[str, Any]) -> None:
-    concurrency = workflow["concurrency"]
-    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
-    assert "github.ref" in concurrency["group"]
-
-
-def test_test_job_runs_each_gate_command_as_its_own_step(workflow: dict[str, Any]) -> None:
-    # Whole-step equality rejects both a removed gate and `poetry run pytest || true`.
-    runs = _runs(_jobs(workflow)["test"])
-    missing = [
-        command
-        for command in (
-            "poetry install --all-extras --no-interaction",
-            "poetry run ruff check .",
-            "poetry run mypy",
-            "poetry run pytest",
-        )
-        if command not in runs
-    ]
-    assert missing == []
-
-
-def test_test_job_verifies_the_interpreter_it_runs_on(workflow: dict[str, Any]) -> None:
-    steps = [s for s in _steps(_jobs(workflow)["test"]) if s.get("name") == "Check the interpreter"]
-    assert len(steps) == 1
-    assert steps[0]["env"] == {"EXPECTED_PYTHON": "${{ matrix.python-version }}"}
-    assert "poetry run python --version" in steps[0]["run"]
-    assert '"${EXPECTED_PYTHON}"' in steps[0]["run"]
-
-
-def test_poetry_is_installed_with_pip_at_an_exact_version(workflow: dict[str, Any]) -> None:
-    installs = [r for r in _runs(_jobs(workflow)["test"]) if "install poetry" in r]
-    assert len(installs) == 1
-    assert re.fullmatch(r"python -m pip install poetry==\d+\.\d+\.\d+", installs[0])
-
-
-def _pinned_poetry(text: str) -> str:
-    pins: list[str] = re.findall(r"\bpoetry==(\d+\.\d+\.\d+)", text)
-    assert len(pins) == 1, pins
-    return pins[0]
+def test_ci_workflow_steps_equal_the_expected_golden_steps(workflow: dict[str, Any]) -> None:
+    # Whole-step equality: nothing can be appended (`|| true`), reordered, hard-coded
+    # or dropped without editing this test. The Poetry version comes from the Dockerfile
+    # so the two pins cannot diverge.
+    poetry = _pinned(DOCKERFILE.read_text(encoding="utf-8"), "poetry")
+    expected = _expected_steps(poetry)
+    assert set(_jobs(workflow)) == set(expected)
+    assert {name: _steps(job) for name, job in _jobs(workflow).items()} == expected
 
 
 def test_poetry_pin_matches_the_dockerfile_and_is_not_vulnerable() -> None:
-    ci_pin = _pinned_poetry(WORKFLOW.read_text(encoding="utf-8"))
-    docker_pin = _pinned_poetry(DOCKERFILE.read_text(encoding="utf-8"))
-    assert ci_pin == docker_pin
-    assert _version_key(ci_pin) >= MIN_POETRY
-
-
-def test_minimal_install_has_no_extras_and_smokes_the_cli(workflow: dict[str, Any]) -> None:
-    job = _jobs(workflow)["minimal-install"]
-    runs = _runs(job)
-    assert "python -m pip install ." in runs
-    assert [r for r in runs if "pip install" in r and "[" in r] == []
-    assert "sensiflow report --source mock" in runs
+    ci = WORKFLOW.read_text(encoding="utf-8")
+    docker = DOCKERFILE.read_text(encoding="utf-8")
+    assert _pinned(ci, "poetry") == _pinned(docker, "poetry")
+    assert _version_key(_pinned(docker, "poetry")) >= MIN_POETRY
+    assert _pinned(docker, "poetry-plugin-export") == EXPECTED_EXPORT_PLUGIN
 
 
 def test_minimal_install_runs_on_the_lowest_and_highest_declared_python(
@@ -351,10 +524,10 @@ def test_minimal_install_runs_on_the_lowest_and_highest_declared_python(
     ]
 
 
-def test_ci_ok_reads_the_results_of_its_needs(workflow: dict[str, Any]) -> None:
-    env = _ci_ok_step(workflow)["env"]
-    assert env["NEEDS_RESULTS"] == "${{ join(needs.*.result, ' ') }}"
-    assert set(env) == {"NEEDS_RESULTS", "EXPECTED_JOBS"}
+def _ci_ok_step(workflow: dict[str, Any]) -> dict[str, Any]:
+    steps = _steps(_jobs(workflow)["ci-ok"])
+    assert len(steps) == 1
+    return steps[0]
 
 
 def test_ci_ok_expects_exactly_the_jobs_it_needs(workflow: dict[str, Any]) -> None:
@@ -365,10 +538,22 @@ def test_ci_ok_expects_exactly_the_jobs_it_needs(workflow: dict[str, Any]) -> No
     assert _ci_ok_step(workflow)["env"]["EXPECTED_JOBS"] == str(len(ci_ok["needs"]))
 
 
-def _ci_ok_step(workflow: dict[str, Any]) -> dict[str, Any]:
-    steps = _steps(_jobs(workflow)["ci-ok"])
-    assert len(steps) == 1
-    return steps[0]
+def _run_script(
+    script: str, directory: Path, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not available")
+    path = directory / "script.sh"
+    path.write_text(script, encoding="utf-8")
+    return subprocess.run(
+        [bash, "-e", str(path)],
+        env=env,
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -392,22 +577,39 @@ def test_ci_ok_script_passes_only_when_every_result_is_success(
     workflow: dict[str, Any], tmp_path: Path, results: str, passes: bool
 ) -> None:
     # Run the real script under the runner default shell with crafted needs results.
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash is not available")
     step = _ci_ok_step(workflow)
-    script = tmp_path / "ci_ok.sh"
-    script.write_text(step["run"], encoding="utf-8")
     env = {"PATH": "/usr/bin:/bin", **step["env"], "NEEDS_RESULTS": results}
-    completed = subprocess.run(
-        [bash, "-e", str(script)],
-        env=env,
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    completed = _run_script(step["run"], tmp_path, env)
     assert (completed.returncode == 0) is passes, completed.stdout + completed.stderr
+
+
+def test_pip_check_script_compares_versions_numerically(
+    workflow: dict[str, Any], tmp_path: Path
+) -> None:
+    # Run the real script with the current interpreter as `python`.
+    step = next(s for s in _steps(_jobs(workflow)["test"]) if s["name"] == "Check pip version")
+    probe = "import pip, re; m = re.match(r'(\\d+)\\.(\\d+)', pip.__version__); print(m[1], m[2])"
+    major, minor = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True
+    ).stdout.split()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    # A wrapper, not a symlink: a symlink outside the venv would lose the venv's pip.
+    wrapper = bindir / "python"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    base_env = {"PATH": f"{bindir}:/usr/bin:/bin"}
+
+    def run(minimum: str) -> int:
+        env = {**base_env, "MIN_PIP": minimum}
+        return _run_script(step["run"], tmp_path, env).returncode
+
+    assert run("0.1") == 0
+    assert run(f"{major}.{minor}") == 0  # the boundary itself passes
+    assert run(f"{major}.{int(minor) + 1}") != 0  # just above fails
+    assert run(f"{int(major) + 1}.0") != 0
+    # "26.10" sorts below "26.2" as a string; a string compare would let this through
+    assert run(f"{major}.{int(minor) + 8}") != 0
 
 
 # --- ci.yml: matrix vs pyproject ---------------------------------------------------
@@ -476,11 +678,12 @@ def test_build_backend_has_an_upper_bound() -> None:
     assert "<" in requirement.group(1)
 
 
-def test_codeowners_covers_the_github_directory() -> None:
+def test_codeowners_covers_the_workflows_and_their_guard_test() -> None:
     rules = [
         line.split()
         for line in CODEOWNERS.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
-    assert [rule for rule in rules if rule[0] == "/.github/" and rule[1:]] != []
+    covered = {rule[0] for rule in rules if rule[1:]}
+    assert {"/.github/", "/tests/test_ci_workflow.py"} <= covered
     assert [rule for rule in rules if not all(o.startswith("@") for o in rule[1:])] == []

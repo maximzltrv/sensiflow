@@ -31,6 +31,24 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Check pip version
+        env:
+          MIN_PIP: "26.2"
+        run: |
+          python -m pip --version
+          python - <<'PY'
+          import os
+          import re
+
+          import pip
+
+          need = tuple(int(part) for part in os.environ["MIN_PIP"].split("."))
+          found = re.match(r"(\d+)\.(\d+)", pip.__version__)
+          if found is None:
+              raise SystemExit(f"cannot parse the pip version {pip.__version__}")
+          if tuple(int(part) for part in found.groups()) < need:
+              raise SystemExit(f"pip {pip.__version__} is older than {os.environ['MIN_PIP']}")
+          PY
       # Tooling is resolved from PyPI at run time, without hashes. The impact is
       # bounded: the token is read-only and the job holds no secrets.
       - name: Install Poetry
@@ -68,6 +86,24 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Check pip version
+        env:
+          MIN_PIP: "26.2"
+        run: |
+          python -m pip --version
+          python - <<'PY'
+          import os
+          import re
+
+          import pip
+
+          need = tuple(int(part) for part in os.environ["MIN_PIP"].split("."))
+          found = re.match(r"(\d+)\.(\d+)", pip.__version__)
+          if found is None:
+              raise SystemExit(f"cannot parse the pip version {pip.__version__}")
+          if tuple(int(part) for part in found.groups()) < need:
+              raise SystemExit(f"pip {pip.__version__} is older than {os.environ['MIN_PIP']}")
+          PY
       # Deliberately mimics an end-user install (no extras, build backend
       # resolved at run time). Same bounded impact: read-only token, no secrets.
       - name: Install the package without extras
