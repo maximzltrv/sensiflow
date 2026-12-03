@@ -29,6 +29,8 @@ WORKFLOW_FILES = sorted([*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.ya
 PYPROJECT = ROOT / "pyproject.toml"
 DOCKERFILE = ROOT / "Dockerfile"
 CODEOWNERS = ROOT / ".github" / "CODEOWNERS"
+BUILD_TOOLS = ROOT / "build-tools"
+LOCK_SCRIPT = ROOT / "scripts" / "lock-build-tools.sh"
 
 PY_CLASSIFIER = "Programming Language :: Python :: "
 MATRIX_EXPR = "${{ matrix.python-version }}"
@@ -45,6 +47,26 @@ ALLOWED_RUNNERS = {"ubuntu-26.04"}
 # Lower Poetry releases have published advisories (fixed in 2.5.2).
 MIN_POETRY = (2, 5, 2)
 EXPECTED_EXPORT_PLUGIN = "1.10.2"
+INSTALL_TOOLCHAIN = (
+    "python -I -m pip install --require-hashes --no-deps"
+    ' -r "build-tools/requirements-py${PYTHON_VERSION}.txt"'
+)
+DOCKER_TOOLCHAIN_COPY = "COPY build-tools/requirements-py3.13.txt ./build-tools/"
+DOCKER_TOOLCHAIN_INSTALL = (
+    "RUN pip install --no-cache-dir --require-hashes --no-deps"
+    " -r build-tools/requirements-py3.13.txt"
+)
+# Repository-level advisory floors that pip-audit cannot see (checked numerically).
+LOCK_FLOORS = {
+    "httpx2": "2.12.0",
+    "httpcore2": "2.10.0",
+    "truststore": "0.10.5",
+    "python-discovery": "1.9.9",
+}
+LOCK_REQUIREMENT = re.compile(
+    r"(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?P<version>\d+(?:\.\d+)*)"
+    r"(?P<hashes>(?: --hash=sha256:[0-9a-f]{64})+)"
+)
 
 TOP_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "strategy", "steps", "needs", "if"}
@@ -72,8 +94,8 @@ FORBIDDEN_SUBSTRINGS = (
 )
 
 PIP_CHECK_SCRIPT = """\
-python -m pip --version
-python - <<'PY'
+python -I -m pip --version
+python -I - <<'PY'
 import os
 import re
 
@@ -157,11 +179,12 @@ def _uses(workflow: dict[str, Any]) -> list[str]:
 
 
 def _strings(node: Any) -> Iterator[str]:
-    """Every string value anywhere in a parsed YAML document."""
+    """Every string key and value anywhere in a parsed YAML document."""
     if isinstance(node, str):
         yield node
     elif isinstance(node, dict):
-        for value in node.values():
+        for key, value in node.items():
+            yield from _strings(key)
             yield from _strings(value)
     elif isinstance(node, list):
         for item in node:
@@ -233,7 +256,7 @@ def _action_step(name: str, action: str, **with_: Any) -> dict[str, Any]:
     return _step(name, uses=f"{action}@{sha}", **({"with": with_} if with_ else {}))
 
 
-def _expected_steps(poetry: str) -> dict[str, list[dict[str, Any]]]:
+def _expected_steps() -> dict[str, list[dict[str, Any]]]:
     """The exact step list of every ci.yml job (whole-step equality, no substring checks)."""
     checkout = _action_step("Check out", "actions/checkout", **{"persist-credentials": False})
     setup = _action_step("Set up Python", "actions/setup-python", **{"python-version": MATRIX_EXPR})
@@ -243,7 +266,11 @@ def _expected_steps(poetry: str) -> dict[str, list[dict[str, Any]]]:
             checkout,
             setup,
             pip_check,
-            _step("Install Poetry", run=f"python -m pip install poetry=={poetry}"),
+            _step(
+                "Install Poetry",
+                env={"PYTHON_VERSION": MATRIX_EXPR},
+                run=INSTALL_TOOLCHAIN,
+            ),
             _step("Install dependencies", run="poetry install --all-extras --no-interaction"),
             _step(
                 "Check the interpreter",
@@ -258,7 +285,7 @@ def _expected_steps(poetry: str) -> dict[str, list[dict[str, Any]]]:
             checkout,
             setup,
             pip_check,
-            _step("Install the package without extras", run="python -m pip install ."),
+            _step("Install the package without extras", run="python -I -m pip install ."),
             _step(
                 "Import the core",
                 run='python -c "import sensiflow; print(sensiflow.__version__)"',
@@ -385,7 +412,9 @@ def test_matrix_jobs_have_one_setup_python_that_reads_the_matrix(
     for name, job in _jobs(any_workflow).items():
         if "strategy" not in job:
             continue
-        setups = [s for s in _steps(job) if s.get("uses", "").lower().startswith("actions/setup-p")]
+        setups = [
+            s for s in _steps(job) if s.get("uses", "").lower().startswith("actions/setup-python@")
+        ]
         if len(setups) != 1 or setups[0].get("with", {}).get("python-version") != MATRIX_EXPR:
             offenders.append(name)
     assert offenders == []
@@ -466,6 +495,8 @@ def test_expressions_are_balanced_allow_listed_and_free_of_forbidden_context(
         "env:\n  X: ${{ matrix.python-version\n",
         "env:\n  X: ${{ matrix.python-version }} ${{ github.actor }}\n",
         "run: echo secrets\n",
+        "env:\n  ? ${{ secrets.X }}\n  : value\n",
+        'env:\n  "${{ github.token }}": value\n',
     ],
 )
 def test_expression_checker_rejects_multiline_and_hidden_forms(snippet: str) -> None:
@@ -497,20 +528,51 @@ def test_run_blocks_contain_no_expression_interpolation(any_workflow: dict[str, 
 
 def test_ci_workflow_steps_equal_the_expected_golden_steps(workflow: dict[str, Any]) -> None:
     # Whole-step equality: nothing can be appended (`|| true`), reordered, hard-coded
-    # or dropped without editing this test. The Poetry version comes from the Dockerfile
-    # so the two pins cannot diverge.
-    poetry = _pinned(DOCKERFILE.read_text(encoding="utf-8"), "poetry")
-    expected = _expected_steps(poetry)
+    # or dropped without editing this test.
+    expected = _expected_steps()
     assert set(_jobs(workflow)) == set(expected)
     assert {name: _steps(job) for name, job in _jobs(workflow).items()} == expected
 
 
-def test_poetry_pin_matches_the_dockerfile_and_is_not_vulnerable() -> None:
-    ci = WORKFLOW.read_text(encoding="utf-8")
-    docker = DOCKERFILE.read_text(encoding="utf-8")
-    assert _pinned(ci, "poetry") == _pinned(docker, "poetry")
-    assert _version_key(_pinned(docker, "poetry")) >= MIN_POETRY
-    assert _pinned(docker, "poetry-plugin-export") == EXPECTED_EXPORT_PLUGIN
+def _requirements_in() -> dict[str, str]:
+    lines = [
+        line.strip()
+        for line in (BUILD_TOOLS / "requirements.in").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    pins = [line.split("==") for line in lines]
+    assert all(len(pin) == 2 for pin in pins), lines
+    return {name: version for name, version in pins}
+
+
+def test_poetry_pin_comes_from_requirements_in_and_is_not_vulnerable() -> None:
+    pins = _requirements_in()
+    assert set(pins) == {"poetry", "poetry-plugin-export"}
+    assert _version_key(pins["poetry"]) >= MIN_POETRY
+    assert pins["poetry-plugin-export"] == EXPECTED_EXPORT_PLUGIN
+
+
+def _builder_stage() -> str:
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    stage = re.search(r"^FROM .* AS builder$(.*?)(?=^FROM |\Z)", text, re.DOTALL | re.MULTILINE)
+    assert stage
+    return stage.group(1)
+
+
+def test_docker_builder_installs_the_hash_locked_toolchain_and_nothing_else() -> None:
+    stage = _builder_stage()
+    lines = [line.strip() for line in stage.splitlines()]
+    assert [line for line in lines if "pip install" in line] == [DOCKER_TOOLCHAIN_INSTALL]
+    assert DOCKER_TOOLCHAIN_COPY in lines
+    # The builder base must be the interpreter the lock file was compiled for.
+    base = re.search(r"^FROM python:(\d+\.\d+)", DOCKERFILE.read_text(encoding="utf-8"), re.M)
+    assert base and base[1] == "3.13"
+    assert "poetry==" not in stage
+
+
+def test_docker_context_ships_the_builder_lock_file() -> None:
+    ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert "!build-tools/requirements-py3.13.txt" in ignore
 
 
 def test_minimal_install_runs_on_the_lowest_and_highest_declared_python(
@@ -620,6 +682,105 @@ def test_pip_check_script_compares_versions_numerically(
     assert run(f"{major}.{int(minor) + 8}") != 0
 
 
+def test_pip_check_ignores_a_pip_package_in_the_working_directory(
+    workflow: dict[str, Any], tmp_path: Path
+) -> None:
+    # Without isolated mode (`-I`) the working directory comes first on sys.path and a
+    # fake `pip` there could report any version.
+    step = next(s for s in _steps(_jobs(workflow)["test"]) if s["name"] == "Check pip version")
+    shadow = tmp_path / "pip"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text('__version__ = "99.0"\n', encoding="utf-8")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "python"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "MIN_PIP": "98.0"}
+    completed = _run_script(step["run"], tmp_path, env)
+    assert completed.returncode != 0, "the check was fooled by a shadowing pip package"
+    assert "99.0" not in completed.stdout + completed.stderr
+
+
+# --- the hash-locked build toolchain -------------------------------------------------
+
+
+LOCK_FILES = sorted(BUILD_TOOLS.glob("requirements-py*.txt"))
+
+
+def _parse_lock(text: str) -> tuple[dict[str, str], list[str]]:
+    """Return ({name: version}, offending logical lines) for a pip-compile lock file."""
+    logical = [
+        " ".join(line.split())
+        for line in text.replace("\\\n", " ").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    pins: dict[str, str] = {}
+    offenders: list[str] = []
+    for line in logical:
+        match = LOCK_REQUIREMENT.fullmatch(line)
+        if match is None:
+            offenders.append(line)
+        else:
+            pins[match["name"].lower()] = match["version"]
+    return pins, offenders
+
+
+def test_lock_files_exist_for_exactly_the_declared_interpreters() -> None:
+    present = sorted(p.name for p in LOCK_FILES)
+    assert present == [f"requirements-py{v}.txt" for v in _declared_versions()]
+
+
+def test_lock_script_covers_the_declared_interpreters() -> None:
+    script = LOCK_SCRIPT.read_text(encoding="utf-8")
+    loop = re.search(r"^for version in ([\d. ]+); do$", script, re.MULTILINE)
+    assert loop
+    assert sorted(loop[1].split(), key=_version_key) == _declared_versions()
+
+
+@pytest.mark.parametrize("path", LOCK_FILES, ids=lambda p: p.name)
+def test_lock_file_has_only_exact_hashed_pins(path: Path) -> None:
+    # Anything that is not `name==x.y.z --hash=sha256:...` (URLs, `-e`, index options,
+    # unhashed or range pins) lands in the offender list.
+    pins, offenders = _parse_lock(path.read_text(encoding="utf-8"))
+    assert pins
+    assert offenders == []
+
+
+@pytest.mark.parametrize("path", LOCK_FILES, ids=lambda p: p.name)
+def test_lock_file_carries_the_reviewed_toolchain_and_floors(path: Path) -> None:
+    pins, _ = _parse_lock(path.read_text(encoding="utf-8"))
+    wanted = _requirements_in()
+    assert {name: pins.get(name) for name in wanted} == wanted
+    below = [
+        f"{name}=={pins[name]} < {floor}"
+        for name, floor in LOCK_FLOORS.items()
+        if name in pins and _version_key(pins[name]) < _version_key(floor)
+    ]
+    assert below == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "requests>=2.0 --hash=sha256:" + "a" * 64,
+        "requests==2.0",
+        "requests==2.0 --hash=sha256:abc",
+        "requests @ https://example.invalid/r.whl",
+        "git+https://example.invalid/r.git",
+        "-e .",
+        "--extra-index-url https://example.invalid/simple",
+        "--index-url https://example.invalid/simple",
+        "--find-links https://example.invalid",
+        "--trusted-host example.invalid",
+    ],
+)
+def test_lock_parser_flags_everything_but_hashed_exact_pins(line: str) -> None:
+    assert _parse_lock(line + "\n")[1] == [line]
+    good = "requests==2.0 \\\n    --hash=sha256:" + "a" * 64 + " \\\n    --hash=sha256:" + "b" * 64
+    assert _parse_lock(good + "\n    # via x\n") == ({"requests": "2.0"}, [])
+
+
 # --- ci.yml: matrix vs pyproject ---------------------------------------------------
 
 
@@ -693,5 +854,10 @@ def test_codeowners_covers_the_workflows_and_their_guard_test() -> None:
         if line.strip() and not line.lstrip().startswith("#")
     ]
     covered = {rule[0] for rule in rules if rule[1:]}
-    assert {"/.github/", "/tests/test_ci_workflow.py"} <= covered
+    assert {
+        "/.github/",
+        "/tests/test_ci_workflow.py",
+        "/build-tools/",
+        "/scripts/lock-build-tools.sh",
+    } <= covered
     assert [rule for rule in rules if not all(o.startswith("@") for o in rule[1:])] == []
