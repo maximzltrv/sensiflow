@@ -35,16 +35,19 @@ jobs:
         with:
           python-version: "3.13"
           update-environment: false
-          pip-version: "26.2.2"
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-          pip-version: "26.2.2"
+      # pip comes from a hash-locked file; setup-python's own pip upgrade is not hashed.
+      - name: Upgrade pip
+        env:
+          TOOLCHAIN_PYTHON: ${{ steps.toolchain.outputs.python-path }}
+        run: '"${TOOLCHAIN_PYTHON}" -I -m pip install --require-hashes --no-deps --only-binary :all: -r build-tools/pip.txt'
       - name: Check pip version
         env:
           PIP_PYTHON: ${{ steps.toolchain.outputs.python-path }}
-          PIP_VERSION: "26.2.2"
+          PIP_VERSION: "26.3"
         run: '[ "$("${PIP_PYTHON}" -I -c ''import pip; print(pip.__version__)'')" = "${PIP_VERSION}" ]'
       # The toolchain is hash-locked; regenerate with scripts/lock-build-tools.sh.
       - name: Install Poetry
@@ -95,11 +98,12 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-          pip-version: "26.2.2"
+      - name: Upgrade pip
+        run: 'python -I -m pip install --require-hashes --no-deps --only-binary :all: -r build-tools/pip.txt'
       - name: Check pip version
         env:
           PIP_PYTHON: python
-          PIP_VERSION: "26.2.2"
+          PIP_VERSION: "26.3"
         run: '[ "$("${PIP_PYTHON}" -I -c ''import pip; print(pip.__version__)'')" = "${PIP_VERSION}" ]'
       # Deliberately mimics an end-user install (no extras, build backend
       # resolved at run time). Same bounded impact: read-only token, no secrets.

@@ -18,6 +18,7 @@ Version 0.1.0 was a development label. It was never published as a release.
 
 - Docker image: both base images use current builds of Python 3.13.18.
 - Docker image: the builder stage installs Poetry from a hash-locked file in `build-tools/`.
+- Docker image: pip is upgraded to 26.3 from a hash-locked file in both stages.
 - Known issue: anyio advisory GHSA-g36m-r6gw-cj73 has no patched release yet. sensiflow and its locked dependencies do not call the affected functions (`anyio.run_process`, `anyio.open_process`). If your own code uses anyio from the `server` or `openmetadata` extras, do not pass a single path-like command to these functions.
 
 ## [0.2.0] - 2026-12-03
