@@ -8,6 +8,18 @@ Before 1.0, a breaking change raises the minor version.
 
 Version 0.1.0 was a development label. It was never published as a release.
 
+## [0.2.1] - 2026-12-03
+
+### Changed
+
+- The build backend requirement has an upper bound: `poetry-core>=2.0,<3.0`.
+
+### Security
+
+- Docker image: both base images use current builds of Python 3.13.18.
+- Docker image: the builder stage installs Poetry from a hash-locked file in `build-tools/`.
+- Known issue: anyio advisory GHSA-g36m-r6gw-cj73 has no patched release yet. sensiflow and its locked dependencies do not call the affected functions (`anyio.run_process`, `anyio.open_process`). If your own code uses anyio from the `server` or `openmetadata` extras, do not pass a single path-like command to these functions.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

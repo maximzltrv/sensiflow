@@ -30,7 +30,7 @@ from sensiflow.writeback import (
     plan_writeback,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "DEFAULT_GENERIC_COLUMNS",
