@@ -562,7 +562,11 @@ def _builder_stage() -> str:
 def test_docker_builder_installs_the_hash_locked_toolchain_and_nothing_else() -> None:
     stage = _builder_stage()
     lines = [line.strip() for line in stage.splitlines()]
-    assert [line for line in lines if "pip install" in line] == [DOCKER_TOOLCHAIN_INSTALL]
+    # `pip3 install`, `python -m pip install` and `poetry add` count as installs too.
+    installs = [
+        ln for ln in lines if re.search(r"\bpip\S*\s+(?:\S+\s+)*install\b|poetry\s+add", ln)
+    ]
+    assert installs == [DOCKER_TOOLCHAIN_INSTALL]
     assert DOCKER_TOOLCHAIN_COPY in lines
     # The builder base must be the interpreter the lock file was compiled for.
     base = re.search(r"^FROM python:(\d+\.\d+)", DOCKERFILE.read_text(encoding="utf-8"), re.M)
