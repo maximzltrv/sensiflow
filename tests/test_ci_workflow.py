@@ -530,6 +530,14 @@ def _ci_ok_step(workflow: dict[str, Any]) -> dict[str, Any]:
     return steps[0]
 
 
+def test_ci_ok_keeps_the_stable_required_check_name(workflow: dict[str, Any]) -> None:
+    # Branch protection refers to this name; renaming the job would leave the required
+    # check pending forever. `needs` of the other jobs would reorder or block the gate.
+    jobs = _jobs(workflow)
+    assert jobs["ci-ok"]["name"] == "ci-ok"
+    assert [n for n, job in jobs.items() if n != "ci-ok" and "needs" in job] == []
+
+
 def test_ci_ok_expects_exactly_the_jobs_it_needs(workflow: dict[str, Any]) -> None:
     jobs = _jobs(workflow)
     ci_ok = jobs["ci-ok"]
