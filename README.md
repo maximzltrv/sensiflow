@@ -1,5 +1,7 @@
 # sensiflow
 
+[![CI](https://github.com/maximzltrv/sensiflow/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/maximzltrv/sensiflow/actions/workflows/ci.yml)
+
 Propagate PII tags along data lineage and classify **how exposed** the PII is at
 each downstream data product.
 
