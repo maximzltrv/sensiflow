@@ -943,6 +943,12 @@ def test_exception_checker_rejects_pins_without_reason_and_date(text: str) -> No
     assert _exception_problems(text) != []
 
 
+def test_requirements_in_comment_names_only_the_real_lock_file() -> None:
+    text = (BUILD_TOOLS / "requirements.in").read_text(encoding="utf-8")
+    assert f"requirements-py{TOOLCHAIN_PYTHON}.txt" in text
+    assert "py3.X" not in text
+
+
 def test_tool_files_are_tied_to_the_toolchain_python() -> None:
     present = sorted(p.name for p in BUILD_TOOLS.glob("*-py*.txt"))
     assert present == sorted([f"requirements-py{TOOLCHAIN_PYTHON}.txt", GENERATOR_FILE])
