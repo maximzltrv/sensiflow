@@ -47,21 +47,35 @@ ALLOWED_RUNNERS = {"ubuntu-26.04"}
 # Lower Poetry releases have published advisories (fixed in 2.5.2).
 MIN_POETRY = (2, 5, 2)
 EXPECTED_EXPORT_PLUGIN = "1.10.2"
-INSTALL_TOOLCHAIN = (
-    "python -I -m pip install --require-hashes --no-deps"
-    ' -r "build-tools/requirements-py${PYTHON_VERSION}.txt"'
-)
-DOCKER_TOOLCHAIN_COPY = "COPY build-tools/requirements-py3.13.txt ./build-tools/"
-DOCKER_TOOLCHAIN_INSTALL = (
-    "RUN pip install --no-cache-dir --require-hashes --no-deps"
-    " -r build-tools/requirements-py3.13.txt"
-)
-# Repository-level advisory floors that pip-audit cannot see (checked numerically).
-LOCK_FLOORS = {
+# The toolchain (Poetry) always runs on this interpreter, in CI and in the Docker builder.
+TOOLCHAIN_PYTHON = "3.13"
+TOOLCHAIN_FILE = f"build-tools/requirements-py{TOOLCHAIN_PYTHON}.txt"
+GENERATOR_FILE = f"lock-tools-py{TOOLCHAIN_PYTHON}.txt"
+# One pip pin ties the setup-python `pip-version`, the CI equality check and the lock
+# generator's own lock. Releases below 26.2.2 carry published advisories.
+PIP_PIN = "26.2.2"
+MIN_PIP_PIN = (26, 2, 2)
+# The flag set of both install sites (CI and the Docker builder), from one place.
+INSTALL_FLAGS = "--require-hashes --no-deps --only-binary :all:"
+INSTALL_TOOLCHAIN = f'"${{TOOLCHAIN_PYTHON}}" -I -m pip install {INSTALL_FLAGS} -r {TOOLCHAIN_FILE}'
+DOCKER_TOOLCHAIN_COPY = f"COPY {TOOLCHAIN_FILE} ./build-tools/"
+DOCKER_TOOLCHAIN_INSTALL = f"RUN pip install --no-cache-dir {INSTALL_FLAGS} -r {TOOLCHAIN_FILE}"
+TOOLCHAIN_EXPR = "${{ steps.toolchain.outputs.python-path }}"
+BUILDER_DIGEST = "sha256:0bb0e853c470a5226d6c32322c4acf37db1d13ec430f053b1967fa1b29e8210c"
+RUNTIME_DIGEST = "sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
+# Floors that floors.txt must keep (at these versions or higher); the lock files are
+# then checked against the file, so the floors live in one place.
+REQUIRED_FLOORS = {
+    "virtualenv": "21.15.11",
+    "filelock": "4.3.0",
+    "platformdirs": "4.14.8",
+    "python-discovery": "1.9.9",
+    "msgpack": "1.2.4",
+    "certifi": "2026.10.18",
     "httpx2": "2.12.0",
     "httpcore2": "2.10.0",
     "truststore": "0.10.5",
-    "python-discovery": "1.9.9",
+    "pip": PIP_PIN,
 }
 LOCK_REQUIREMENT = re.compile(
     r"(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?P<version>\d+(?:\.\d+)*)"
@@ -70,10 +84,10 @@ LOCK_REQUIREMENT = re.compile(
 
 TOP_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "strategy", "steps", "needs", "if"}
-STEP_KEYS = {"name", "uses", "with", "run", "env"}
+STEP_KEYS = {"id", "name", "uses", "with", "run", "env"}
 WITH_KEYS = {
     "actions/checkout": {"persist-credentials"},
-    "actions/setup-python": {"python-version"},
+    "actions/setup-python": {"python-version", "update-environment", "pip-version"},
 }
 
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
@@ -82,6 +96,7 @@ ALLOWED_EXPRESSIONS = {
     "github.ref",
     "github.event_name == 'pull_request'",
     "matrix.python-version",
+    "steps.toolchain.outputs.python-path",
     "join(needs.*.result, ' ')",
 }
 FORBIDDEN_SUBSTRINGS = (
@@ -93,27 +108,14 @@ FORBIDDEN_SUBSTRINGS = (
     "github.token",
 )
 
-PIP_CHECK_SCRIPT = """\
-python -I -m pip --version
-python -I - <<'PY'
-import os
-import re
-
-import pip
-
-need = tuple(int(part) for part in os.environ["MIN_PIP"].split("."))
-found = re.match(r"(\\d+)\\.(\\d+)", pip.__version__)
-if found is None:
-    raise SystemExit(f"cannot parse the pip version {pip.__version__}")
-if tuple(int(part) for part in found.groups()) < need:
-    raise SystemExit(f"pip {pip.__version__} is older than {os.environ['MIN_PIP']}")
-PY
-"""
+PIP_CHECK_RUN = (
+    '[ "$("${PIP_PYTHON}" -I -c \'import pip; print(pip.__version__)\')" = "${PIP_VERSION}" ]'
+)
 INTERPRETER_CHECK_SCRIPT = """\
-poetry run python --version
-actual="$(poetry run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
+"${TOOLCHAIN_PYTHON}" -I -m poetry run python --version
+actual="$("${TOOLCHAIN_PYTHON}" -I -m poetry run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
 [ "${actual}" = "${EXPECTED_PYTHON}" ]
-"""
+"""  # noqa: E501
 CI_OK_SCRIPT = """\
 echo "needed job results: ${NEEDS_RESULTS}"
 [ -n "${NEEDS_RESULTS}" ] || exit 1
@@ -256,35 +258,72 @@ def _action_step(name: str, action: str, **with_: Any) -> dict[str, Any]:
     return _step(name, uses=f"{action}@{sha}", **({"with": with_} if with_ else {}))
 
 
+def _poetry(name: str, command: str, **env: str) -> dict[str, Any]:
+    return _step(
+        name,
+        env={"TOOLCHAIN_PYTHON": TOOLCHAIN_EXPR, **env},
+        run=f'"${{TOOLCHAIN_PYTHON}}" -I -m poetry {command}',
+    )
+
+
 def _expected_steps() -> dict[str, list[dict[str, Any]]]:
     """The exact step list of every ci.yml job (whole-step equality, no substring checks)."""
     checkout = _action_step("Check out", "actions/checkout", **{"persist-credentials": False})
-    setup = _action_step("Set up Python", "actions/setup-python", **{"python-version": MATRIX_EXPR})
-    pip_check = _step("Check pip version", env={"MIN_PIP": "26.2"}, run=PIP_CHECK_SCRIPT)
+    setup = _action_step(
+        "Set up Python",
+        "actions/setup-python",
+        **{"python-version": MATRIX_EXPR, "pip-version": PIP_PIN},
+    )
+    toolchain = {
+        **_action_step(
+            "Set up the toolchain Python",
+            "actions/setup-python",
+            **{
+                "python-version": TOOLCHAIN_PYTHON,
+                "update-environment": False,
+                "pip-version": PIP_PIN,
+            },
+        ),
+        "id": "toolchain",
+    }
     return {
         "test": [
             checkout,
+            toolchain,
             setup,
-            pip_check,
             _step(
-                "Install Poetry",
-                env={"PYTHON_VERSION": MATRIX_EXPR},
-                run=INSTALL_TOOLCHAIN,
+                "Check pip version",
+                env={"PIP_PYTHON": TOOLCHAIN_EXPR, "PIP_VERSION": PIP_PIN},
+                run=PIP_CHECK_RUN,
             ),
-            _step("Install dependencies", run="poetry install --all-extras --no-interaction"),
+            _step(
+                "Install Poetry", env={"TOOLCHAIN_PYTHON": TOOLCHAIN_EXPR}, run=INSTALL_TOOLCHAIN
+            ),
+            _step(
+                "Install dependencies",
+                env={"TOOLCHAIN_PYTHON": TOOLCHAIN_EXPR},
+                run=(
+                    '"${TOOLCHAIN_PYTHON}" -I -m poetry env use "$(command -v python)"\n'
+                    '"${TOOLCHAIN_PYTHON}" -I -m poetry install --all-extras --no-interaction\n'
+                ),
+            ),
             _step(
                 "Check the interpreter",
-                env={"EXPECTED_PYTHON": MATRIX_EXPR},
+                env={"TOOLCHAIN_PYTHON": TOOLCHAIN_EXPR, "EXPECTED_PYTHON": MATRIX_EXPR},
                 run=INTERPRETER_CHECK_SCRIPT,
             ),
-            _step("Ruff", run="poetry run ruff check ."),
-            _step("Mypy", run="poetry run mypy"),
-            _step("Pytest", run="poetry run pytest"),
+            _poetry("Ruff", "run ruff check ."),
+            _poetry("Mypy", "run mypy"),
+            _poetry("Pytest", "run pytest"),
         ],
         "minimal-install": [
             checkout,
             setup,
-            pip_check,
+            _step(
+                "Check pip version",
+                env={"PIP_PYTHON": "python", "PIP_VERSION": PIP_PIN},
+                run=PIP_CHECK_RUN,
+            ),
             _step("Install the package without extras", run="python -I -m pip install ."),
             _step(
                 "Import the core",
@@ -405,19 +444,49 @@ def test_strategy_only_sets_fail_fast_false_and_the_python_matrix(
     assert offenders == []
 
 
+def _setup_steps(job: dict[str, Any]) -> list[dict[str, Any]]:
+    return [s for s in _steps(job) if s.get("uses", "").lower().startswith("actions/setup-python@")]
+
+
 def test_matrix_jobs_have_one_setup_python_that_reads_the_matrix(
     any_workflow: dict[str, Any],
 ) -> None:
+    # Exactly one setup-python step reads the matrix and updates the environment; every
+    # other one (the toolchain interpreter) has a literal version and leaves PATH alone.
     offenders: list[str] = []
     for name, job in _jobs(any_workflow).items():
         if "strategy" not in job:
             continue
-        setups = [
-            s for s in _steps(job) if s.get("uses", "").lower().startswith("actions/setup-python@")
+        setups = _setup_steps(job)
+        reading = [
+            s
+            for s in setups
+            if s.get("with", {}).get("python-version") == MATRIX_EXPR
+            and "update-environment" not in s["with"]
         ]
-        if len(setups) != 1 or setups[0].get("with", {}).get("python-version") != MATRIX_EXPR:
+        others = [s for s in setups if s not in reading]
+        if len(reading) != 1 or any(
+            not isinstance(s["with"].get("python-version"), str)
+            or "${{" in s["with"]["python-version"]
+            or s["with"].get("update-environment") is not False
+            for s in others
+        ):
             offenders.append(name)
     assert offenders == []
+
+
+def test_every_setup_python_pins_pip_to_the_shared_pin(any_workflow: dict[str, Any]) -> None:
+    offenders = [
+        f"{name}: {s.get('name')}"
+        for name, job in _jobs(any_workflow).items()
+        for s in _setup_steps(job)
+        if s["with"].get("pip-version") != PIP_PIN
+    ]
+    assert offenders == []
+
+
+def test_pip_pin_is_not_below_the_advisory_floor() -> None:
+    assert _version_key(PIP_PIN) >= MIN_PIP_PIN
 
 
 # --- every workflow file: actions and expressions -----------------------------------
@@ -568,15 +637,22 @@ def test_docker_builder_installs_the_hash_locked_toolchain_and_nothing_else() ->
     ]
     assert installs == [DOCKER_TOOLCHAIN_INSTALL]
     assert DOCKER_TOOLCHAIN_COPY in lines
-    # The builder base must be the interpreter the lock file was compiled for.
-    base = re.search(r"^FROM python:(\d+\.\d+)", DOCKERFILE.read_text(encoding="utf-8"), re.M)
-    assert base and base[1] == "3.13"
     assert "poetry==" not in stage
 
 
-def test_docker_context_ships_the_builder_lock_file() -> None:
+def test_docker_base_images_are_the_current_pinned_python_313_builds() -> None:
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    python = re.escape(TOOLCHAIN_PYTHON)
+    assert re.search(rf"^FROM python:{python}\.\d+@{BUILDER_DIGEST} AS builder$", text, re.M)
+    assert re.search(rf"^FROM python:{python}\.\d+-slim@{RUNTIME_DIGEST}$", text, re.M)
+    # No other digest (for example a stale one) may linger in the file.
+    assert set(re.findall(r"sha256:[0-9a-f]{64}", text)) == {BUILDER_DIGEST, RUNTIME_DIGEST}
+
+
+def test_docker_context_ships_only_the_builder_lock_file() -> None:
     ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-    assert "!build-tools/requirements-py3.13.txt" in ignore
+    assert f"!{TOOLCHAIN_FILE}" in ignore
+    assert [line for line in ignore if "build-tools" in line] == [f"!{TOOLCHAIN_FILE}"]
 
 
 def test_minimal_install_runs_on_the_lowest_and_highest_declared_python(
@@ -657,59 +733,92 @@ def test_ci_ok_script_passes_only_when_every_result_is_success(
     assert (completed.returncode == 0) is passes, completed.stdout + completed.stderr
 
 
-def test_pip_check_script_compares_versions_numerically(
-    workflow: dict[str, Any], tmp_path: Path
+def _pip_check_step(workflow: dict[str, Any], job: str) -> dict[str, Any]:
+    return next(s for s in _steps(_jobs(workflow)[job]) if s["name"] == "Check pip version")
+
+
+def _installed_pip() -> str:
+    return subprocess.run(
+        [sys.executable, "-I", "-c", "import pip; print(pip.__version__)"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("job", ["test", "minimal-install"])
+def test_pip_check_passes_only_for_exactly_the_pinned_version(
+    workflow: dict[str, Any], tmp_path: Path, job: str
 ) -> None:
-    # Run the real script with the current interpreter as `python`.
-    step = next(s for s in _steps(_jobs(workflow)["test"]) if s["name"] == "Check pip version")
-    probe = "import pip, re; m = re.match(r'(\\d+)\\.(\\d+)', pip.__version__); print(m[1], m[2])"
-    major, minor = subprocess.run(
-        [sys.executable, "-c", probe], capture_output=True, text=True, check=True
-    ).stdout.split()
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    # A wrapper, not a symlink: a symlink outside the venv would lose the venv's pip.
-    wrapper = bindir / "python"
-    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
-    wrapper.chmod(0o755)
-    base_env = {"PATH": f"{bindir}:/usr/bin:/bin"}
-
-    def run(minimum: str) -> int:
-        env = {**base_env, "MIN_PIP": minimum}
-        return _run_script(step["run"], tmp_path, env).returncode
-
-    assert run("0.1") == 0
-    assert run(f"{major}.{minor}") == 0  # the boundary itself passes
-    assert run(f"{major}.{int(minor) + 1}") != 0  # just above fails
-    assert run(f"{int(major) + 1}.0") != 0
-    # "26.10" sorts below "26.2" as a string; a string compare would let this through
-    assert run(f"{major}.{int(minor) + 8}") != 0
+    # Run the real line with the current interpreter as the pip under test.
+    run = _pip_check_step(workflow, job)["run"]
+    base = {"PATH": "/usr/bin:/bin", "PIP_PYTHON": sys.executable}
+    installed = _installed_pip()
+    assert _run_script(run, tmp_path, {**base, "PIP_VERSION": installed}).returncode == 0
+    for other in ("", "0.1", f"{installed}.1", installed.rsplit(".", 1)[0]):
+        assert _run_script(run, tmp_path, {**base, "PIP_VERSION": other}).returncode != 0, other
 
 
 def test_pip_check_ignores_a_pip_package_in_the_working_directory(
     workflow: dict[str, Any], tmp_path: Path
 ) -> None:
     # Without isolated mode (`-I`) the working directory comes first on sys.path and a
-    # fake `pip` there could report any version.
-    step = next(s for s in _steps(_jobs(workflow)["test"]) if s["name"] == "Check pip version")
+    # fake `pip` there could report any version, including the pinned one.
+    run = _pip_check_step(workflow, "test")["run"]
     shadow = tmp_path / "pip"
     shadow.mkdir()
     (shadow / "__init__.py").write_text('__version__ = "99.0"\n', encoding="utf-8")
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    wrapper = bindir / "python"
-    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
-    wrapper.chmod(0o755)
-    env = {"PATH": f"{bindir}:/usr/bin:/bin", "MIN_PIP": "98.0"}
-    completed = _run_script(step["run"], tmp_path, env)
+    env = {"PATH": "/usr/bin:/bin", "PIP_PYTHON": sys.executable, "PIP_VERSION": "99.0"}
+    completed = _run_script(run, tmp_path, env)
     assert completed.returncode != 0, "the check was fooled by a shadowing pip package"
-    assert "99.0" not in completed.stdout + completed.stderr
 
 
 # --- the hash-locked build toolchain -------------------------------------------------
 
 
-LOCK_FILES = sorted(BUILD_TOOLS.glob("requirements-py*.txt"))
+LOCK_FILES = [BUILD_TOOLS / f"requirements-py{TOOLCHAIN_PYTHON}.txt", BUILD_TOOLS / GENERATOR_FILE]
+
+
+def _in_pins(name: str) -> dict[str, str]:
+    lines = [
+        line.strip()
+        for line in (BUILD_TOOLS / name).read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    pins = [line.split("==") for line in lines]
+    assert all(len(pin) == 2 for pin in pins), lines
+    return {n: v for n, v in pins}
+
+
+def _floors() -> dict[str, str]:
+    lines = [
+        line.strip()
+        for line in (BUILD_TOOLS / "floors.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    parsed = [re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)>=(\d+(?:\.\d+)*)", ln) for ln in lines]
+    assert all(parsed), lines
+    return {m[1]: m[2] for m in parsed if m}
+
+
+def _exception_problems(text: str) -> list[str]:
+    """Pins without a directly preceding comment that names a reason and an upload date."""
+    problems: list[str] = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*==\d+(?:\.\d+)*", line.strip()):
+            problems.append(f"not an exact pin: {line!r}")
+            continue
+        previous = lines[index - 1] if index else ""
+        if not (
+            previous.lstrip().startswith("#")
+            and re.search(r"\d{4}-\d{2}-\d{2}", previous)
+            and re.search(r"floor|required|advisory|security", previous, re.I)
+        ):
+            problems.append(f"no reason and date comment above: {line!r}")
+    return problems
 
 
 def _parse_lock(text: str) -> tuple[dict[str, str], list[str]]:
@@ -730,18 +839,6 @@ def _parse_lock(text: str) -> tuple[dict[str, str], list[str]]:
     return pins, offenders
 
 
-def test_lock_files_exist_for_exactly_the_declared_interpreters() -> None:
-    present = sorted(p.name for p in LOCK_FILES)
-    assert present == [f"requirements-py{v}.txt" for v in _declared_versions()]
-
-
-def test_lock_script_covers_the_declared_interpreters() -> None:
-    script = LOCK_SCRIPT.read_text(encoding="utf-8")
-    loop = re.search(r"^for version in ([\d. ]+); do$", script, re.MULTILINE)
-    assert loop
-    assert sorted(loop[1].split(), key=_version_key) == _declared_versions()
-
-
 @pytest.mark.parametrize("path", LOCK_FILES, ids=lambda p: p.name)
 def test_lock_file_has_only_exact_hashed_pins(path: Path) -> None:
     # Anything that is not `name==x.y.z --hash=sha256:...` (URLs, `-e`, index options,
@@ -752,16 +849,127 @@ def test_lock_file_has_only_exact_hashed_pins(path: Path) -> None:
 
 
 @pytest.mark.parametrize("path", LOCK_FILES, ids=lambda p: p.name)
-def test_lock_file_carries_the_reviewed_toolchain_and_floors(path: Path) -> None:
+def test_lock_file_satisfies_the_floors(path: Path) -> None:
     pins, _ = _parse_lock(path.read_text(encoding="utf-8"))
-    wanted = _requirements_in()
-    assert {name: pins.get(name) for name in wanted} == wanted
     below = [
         f"{name}=={pins[name]} < {floor}"
-        for name, floor in LOCK_FLOORS.items()
+        for name, floor in _floors().items()
         if name in pins and _version_key(pins[name]) < _version_key(floor)
     ]
     assert below == []
+
+
+def test_toolchain_lock_carries_exactly_the_reviewed_requirements() -> None:
+    pins, _ = _parse_lock(LOCK_FILES[0].read_text(encoding="utf-8"))
+    wanted = _in_pins("requirements.in")
+    assert {name: pins.get(name) for name in wanted} == wanted
+
+
+def test_generator_lock_carries_pip_tools_and_the_shared_pip_pin() -> None:
+    pins, _ = _parse_lock(LOCK_FILES[1].read_text(encoding="utf-8"))
+    wanted = _in_pins("lock-tools.in")
+    assert wanted["pip"] == PIP_PIN
+    assert set(wanted) == {"pip-tools", "pip"}
+    assert {name: pins.get(name) for name in wanted} == wanted
+
+
+def test_floors_file_keeps_every_required_floor() -> None:
+    floors = _floors()
+    missing = [
+        name
+        for name, version in REQUIRED_FLOORS.items()
+        if name not in floors or _version_key(floors[name]) < _version_key(version)
+    ]
+    assert missing == []
+
+
+def test_cooldown_exceptions_are_exact_pins_with_a_reason_and_a_date() -> None:
+    text = (BUILD_TOOLS / "cooldown-exceptions.txt").read_text(encoding="utf-8")
+    assert _exception_problems(text) == []
+    floors = _floors()
+    pins = {
+        ln.split("==")[0]: ln.split("==")[1]
+        for ln in text.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    }
+    # An exception exists only because a floor demands that release.
+    unjustified = [
+        n for n, v in pins.items() if n not in floors or _version_key(v) < _version_key(floors[n])
+    ]
+    assert unjustified == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "python-discovery==1.9.9\n",
+        "# python-discovery 1.9.9\npython-discovery==1.9.9\n",
+        "# floor fix, no date\npython-discovery==1.9.9\n",
+        "# 2026-11-30\npython-discovery==1.9.9\n",
+        "# floor fix 2026-11-30\n\npython-discovery==1.9.9\n",
+        "# floor fix 2026-11-30\npython-discovery>=1.9.9\n",
+    ],
+)
+def test_exception_checker_rejects_pins_without_reason_and_date(text: str) -> None:
+    assert _exception_problems(text) != []
+
+
+def test_tool_files_are_tied_to_the_toolchain_python() -> None:
+    present = sorted(p.name for p in BUILD_TOOLS.glob("*-py*.txt"))
+    assert present == sorted([f"requirements-py{TOOLCHAIN_PYTHON}.txt", GENERATOR_FILE])
+    headers = [
+        f"autogenerated by pip-compile with Python {TOOLCHAIN_PYTHON}"
+        in path.read_text(encoding="utf-8")[:300]
+        for path in LOCK_FILES
+    ]
+    assert headers == [True, True]
+
+
+def test_lock_script_runs_one_pinned_amd64_image_equal_to_the_runtime_base() -> None:
+    script = LOCK_SCRIPT.read_text(encoding="utf-8")
+    images = re.findall(r"python:[\w.-]+@sha256:[0-9a-f]{64}", script)
+    assert [i.split("@")[1] for i in images] == [RUNTIME_DIGEST]
+    assert images[0].startswith(f"python:{TOOLCHAIN_PYTHON}-slim@")
+    assert "--platform linux/amd64" in script
+    assert "set -euo pipefail" in script
+
+
+def test_lock_script_installs_the_generator_from_its_hash_lock() -> None:
+    script = LOCK_SCRIPT.read_text(encoding="utf-8")
+    logical = [" ".join(ln.split()) for ln in re.sub(r"\\\n", " ", script).splitlines()]
+    installs = [ln for ln in logical if "pip install" in ln]
+    hashed = f"/tmp/lock/bin/python -I -m pip install --quiet --no-cache-dir {INSTALL_FLAGS}"
+    assert hashed + f" -r {GENERATOR_FILE}" in installs
+    # The only unhashed install is the one-off bootstrap of the pinned pip-tools.
+    unhashed = [ln for ln in installs if "--require-hashes" not in ln]
+    assert len(unhashed) == 1
+    assert unhashed[0].endswith(f"pip-tools=={_in_pins('lock-tools.in')['pip-tools']}")
+    branch = script.index('if [ "${MODE}" = bootstrap ]')
+    assert branch < script.index("pip-tools==", branch) < script.index("else", branch)
+
+
+def test_lock_script_applies_the_cooldown_in_both_passes_and_audits_it() -> None:
+    script = LOCK_SCRIPT.read_text(encoding="utf-8")
+    assert re.search(r'^COOLDOWN_CUTOFF="\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"$', script, re.M)
+    assert '--pip-args "--uploaded-prior-to ${COOLDOWN_CUTOFF}"' in script
+    assert "-c floors.txt" in script
+    assert "-c cooldown-exceptions.txt" in script
+    assert "cooldown audit failed" in script
+
+
+def test_ci_toolchain_step_uses_the_toolchain_python_literal(workflow: dict[str, Any]) -> None:
+    step = next(s for s in _steps(_jobs(workflow)["test"]) if s.get("id") == "toolchain")
+    assert step["with"]["python-version"] == TOOLCHAIN_PYTHON
+    assert step["with"]["update-environment"] is False
+
+
+def test_install_sites_share_one_flag_set() -> None:
+    ci = WORKFLOW.read_text(encoding="utf-8")
+    docker = DOCKERFILE.read_text(encoding="utf-8")
+    ci_flags = re.findall(r"pip install (.*?) -r ", ci)
+    docker_flags = re.findall(r"pip install --no-cache-dir (.*?) -r ", docker)
+    assert ci_flags == [INSTALL_FLAGS]
+    assert docker_flags == [INSTALL_FLAGS]
 
 
 @pytest.mark.parametrize(
