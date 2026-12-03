@@ -10,28 +10,40 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a run on master: the next merge must not hide a red result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     name: test (py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      # Tooling is resolved from PyPI at run time, without hashes. The impact is
+      # bounded: the token is read-only and the job holds no secrets.
       - name: Install Poetry
-        run: pipx install poetry==2.5.2
+        run: python -m pip install poetry==2.5.2
       - name: Install dependencies
         run: poetry install --all-extras --no-interaction
+      - name: Check the interpreter
+        env:
+          EXPECTED_PYTHON: ${{ matrix.python-version }}
+        run: |
+          poetry run python --version
+          actual="$(poetry run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
+          [ "${actual}" = "${EXPECTED_PYTHON}" ]
       - name: Ruff
         run: poetry run ruff check .
       - name: Mypy
@@ -40,16 +52,24 @@ jobs:
         run: poetry run pytest
 
   minimal-install:
-    name: minimal-install (no extras)
-    runs-on: ubuntu-latest
+    name: minimal-install (py${{ matrix.python-version }})
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+      # Deliberately mimics an end-user install (no extras, build backend
+      # resolved at run time). Same bounded impact: read-only token, no secrets.
       - name: Install the package without extras
         run: python -m pip install .
       - name: Import the core
@@ -59,7 +79,7 @@ jobs:
 
   ci-ok:
     name: ci-ok
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     needs: [test, minimal-install]
     if: always()
@@ -67,10 +87,14 @@ jobs:
       - name: Require every job to succeed
         env:
           NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
+          EXPECTED_JOBS: "2"
         run: |
           echo "needed job results: ${NEEDS_RESULTS}"
+          [ -n "${NEEDS_RESULTS}" ] || exit 1
+          count=0
+          # The expansion is unquoted on purpose: it splits the results into words.
           for result in ${NEEDS_RESULTS}; do
-            if [ "${result}" != "success" ]; then
-              exit 1
-            fi
+            [ "${result}" = "success" ] || exit 1
+            count=$((count + 1))
           done
+          [ "${count}" -eq "${EXPECTED_JOBS}" ] || exit 1
