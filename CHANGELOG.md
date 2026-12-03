@@ -17,12 +17,13 @@ Version 0.1.0 was a development label. It was never published as a release.
   `--root` values that contain `*`, `?` or `[` are treated as glob patterns.
 - `sensiflow check`: a CI gate that fails on a PII exposure threshold.
   Exit codes 0 to 3 are fixed. Library entry point: `evaluate_gate`.
-- `sensiflow propagate`: write derived PII markup back to the catalog.
-  It is a dry run by default.
+- `sensiflow propagate`: write derived PII markup back to the lineage source
+  (OpenMetadata tags or dbt properties files). It is a dry run by default.
   Library entry points: `plan_writeback`, `diff_writeback`,
   `apply_writeback`, `WritebackTarget`.
 - `sensiflow serve`: an HTTP API under `/v1`.
-  It needs the `[server]` extra. A Docker image is also available.
+  It needs the `[server]` extra.
+  A `Dockerfile` and `scripts/docker-build.sh` are included to build an image.
 
 ### Changed
 
